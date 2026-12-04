@@ -383,33 +383,18 @@ func (s *Service) Adopt(ctx context.Context, name string, builds bool) error {
 	return s.protect(ctx, name)
 }
 
-// GitHub Actions' own app: the sync workflow's token acts as it when it moves
-// .joict/base and publishes a release.
-const actionsAppID = 15368
-
-// protect keeps joict and release tags out of reach of anything but the sync
-// workflow and repository admins. The fix bot and this server's own App token
-// can only propose changes through pull requests.
+// protect keeps joict's history: no force-pushes and no deletion, except by
+// repository admins. Rulesets cannot exempt GitHub Actions' own token, which
+// the sync uses to move .joict/base and publish releases, so they cannot also
+// require pull requests. That rule holds by construction instead: this server
+// and the fix bot only ever push new branches and open pull requests.
 func (s *Service) protect(ctx context.Context, name string) error {
-	bypass := []map[string]any{
-		{"actor_id": actionsAppID, "actor_type": "Integration", "bypass_mode": "always"},
-		{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}, // admin
-	}
-	want := []map[string]any{
-		{
-			"name": "fork-keeper: joict through pull requests", "target": "branch", "enforcement": "active", "bypass_actors": bypass,
-			"conditions": map[string]any{"ref_name": map[string]any{"include": []string{"refs/heads/" + Branch}, "exclude": []string{}}},
-			"rules": []map[string]any{
-				{"type": "deletion"}, {"type": "non_fast_forward"},
-				{"type": "pull_request", "parameters": map[string]any{"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": false, "require_code_owner_review": false, "require_last_push_approval": false, "required_review_thread_resolution": false}},
-			},
-		},
-		{
-			"name": "fork-keeper: releases come from the sync", "target": "tag", "enforcement": "active", "bypass_actors": bypass,
-			"conditions": map[string]any{"ref_name": map[string]any{"include": []string{"~ALL"}, "exclude": []string{}}},
-			"rules":      []map[string]any{{"type": "creation"}, {"type": "update"}, {"type": "deletion"}},
-		},
-	}
+	want := []map[string]any{{
+		"name": "fork-keeper: keep joict history", "target": "branch", "enforcement": "active",
+		"bypass_actors": []map[string]any{{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}},
+		"conditions":    map[string]any{"ref_name": map[string]any{"include": []string{"refs/heads/" + Branch}, "exclude": []string{}}},
+		"rules":         []map[string]any{{"type": "deletion"}, {"type": "non_fast_forward"}},
+	}}
 	var have []struct {
 		ID   int    `json:"id"`
 		Name string `json:"name"`

@@ -19,7 +19,7 @@ func TestCreateSetsUpARecipeFork(t *testing.T) {
 		"POST /repos/joict-forks/tool/git/blobs":         `{"sha":"blob"}`,
 		"POST /repos/joict-forks/tool/git/trees":         `{"sha":"tree"}`,
 		"POST /repos/joict-forks/tool/git/commits":       `{"sha":"c1"}`,
-		"GET /repos/joict-forks/tool/rulesets":           `[{"id":4,"name":"fork-keeper: joict through pull requests"}]`,
+		"GET /repos/joict-forks/tool/rulesets":           `[{"id":4,"name":"fork-keeper: keep joict history"}]`,
 	})
 	s.WorkflowRef, s.WorkflowTemplate = "v1.2.3", templates.Workflow
 	msg, err := s.Create(context.Background(), CreateIn{Upstream: "up/tool", Why: "needs X", Image: true})
@@ -47,12 +47,12 @@ func TestCreateSetsUpARecipeFork(t *testing.T) {
 	if w := f.wrote("PUT /repos/joict-forks/tool/topics"); len(w) != 1 || !strings.Contains(w[0], Topic) {
 		t.Errorf("topic: %q", w)
 	}
-	// One ruleset exists and is updated, the other is created.
-	if w := f.wrote("PUT /repos/joict-forks/tool/rulesets/4"); len(w) != 1 {
+	// The ruleset exists already, so it is updated, not created again.
+	if w := f.wrote("PUT /repos/joict-forks/tool/rulesets/4"); len(w) != 1 || !strings.Contains(w[0], "non_fast_forward") {
 		t.Errorf("ruleset update: %q", w)
 	}
-	if w := f.wrote("POST /repos/joict-forks/tool/rulesets"); len(w) != 1 || !strings.Contains(w[0], `"target":"tag"`) {
-		t.Errorf("ruleset create: %q", w)
+	if w := f.wrote("POST /repos/joict-forks/tool/rulesets"); len(w) != 0 {
+		t.Errorf("ruleset created twice: %q", w)
 	}
 }
 

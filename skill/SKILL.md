@@ -18,7 +18,7 @@ Every fork lives in the GitHub organization `joict-forks` and is listed by `list
   - Optional `.joict/toolchain.sh`, `.joict/build.sh`, `.joict/test.sh`.
 - Every day, and on `sync_fork`, the `fork-keeper` workflow checks out upstream's newest release, applies the patches, builds and tests, and publishes release `<upstream version>-joict<n>`. With an `image` block it also pushes `ghcr.io/joict-forks/<repo>:<release>`, which the cluster pulls through `zot.joict.nl`.
 - What uses the fork follows its releases through Renovate. fork-keeper never deploys anything.
-- `joict` only takes pull requests. The user merges them; their check builds and tests the change first.
+- Changes to `joict` go through pull requests, which the user merges after their check has built and tested the change. Only the sync workflow commits to `joict` directly (moving `.joict/base`); `joict` cannot be force-pushed or deleted.
 
 ## Make a fork
 
