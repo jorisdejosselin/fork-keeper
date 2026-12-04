@@ -25,9 +25,10 @@ type Spec struct {
 }
 
 type Image struct {
-	Dockerfile string   `yaml:"dockerfile,omitempty" json:"dockerfile,omitempty"`
-	Context    string   `yaml:"context,omitempty" json:"context,omitempty"`
-	Platforms  []string `yaml:"platforms,omitempty" json:"platforms,omitempty"`
+	Dockerfile string            `yaml:"dockerfile,omitempty" json:"dockerfile,omitempty"`
+	Context    string            `yaml:"context,omitempty" json:"context,omitempty"`
+	Platforms  []string          `yaml:"platforms,omitempty" json:"platforms,omitempty"`
+	BuildArgs  map[string]string `yaml:"build_args,omitempty" json:"build_args,omitempty"`
 }
 
 type Patch struct {

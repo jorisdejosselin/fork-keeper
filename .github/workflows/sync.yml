@@ -260,7 +260,16 @@ jobs:
       - name: Image name
         id: image
         if: steps.release.outputs.build == 'true' && steps.spec.outputs.image == 'true'
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          # image.build_args in .fork.yaml; {release} becomes the release name.
+          {
+            echo "build_args<<EOF"
+            yq -r '.image.build_args // {} | to_entries | .[] | .key + "=" + .value' recipe/.fork.yaml | sed "s/{release}/${TAG}/g"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - name: Build the image${{ env.PUBLISH == 'true' && ' and push it' || '' }}
         if: steps.release.outputs.build == 'true' && steps.spec.outputs.image == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -268,6 +277,7 @@ jobs:
           context: upstream/${{ steps.spec.outputs.context }}
           file: upstream/${{ steps.spec.outputs.context }}/${{ steps.spec.outputs.dockerfile }}
           platforms: ${{ steps.spec.outputs.platforms }}
+          build-args: ${{ steps.image.outputs.build_args }}
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.image.outputs.name }}:${{ steps.upstream.outputs.tag }}
           labels: |
