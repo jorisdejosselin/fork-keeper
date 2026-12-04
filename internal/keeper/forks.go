@@ -360,6 +360,11 @@ func (s *Service) next(sp *Spec) string {
 // create_fork uses it, and adopt_fork brings an existing repository in line.
 func (s *Service) Adopt(ctx context.Context, name string, builds bool) error {
 	base := fmt.Sprintf("/repos/%s/%s", s.org(), name)
+	// GitHub refuses allowed_actions while Actions is off.
+	actions := map[string]any{"enabled": builds}
+	if builds {
+		actions["allowed_actions"] = "all"
+	}
 	steps := []struct {
 		what         string
 		method, path string
@@ -367,7 +372,7 @@ func (s *Service) Adopt(ctx context.Context, name string, builds bool) error {
 	}{
 		{"set the default branch", "PATCH", base, map[string]any{"default_branch": Branch, "has_issues": true, "has_wiki": false, "has_projects": false}},
 		{"set the topic", "PUT", base + "/topics", map[string]any{"names": []string{Topic}}},
-		{"turn on Actions", "PUT", base + "/actions/permissions", map[string]any{"enabled": builds, "allowed_actions": "all"}},
+		{"set Actions", "PUT", base + "/actions/permissions", actions},
 	}
 	for _, st := range steps {
 		if err := s.GH.Do(ctx, st.method, st.path, st.body, nil); err != nil {
