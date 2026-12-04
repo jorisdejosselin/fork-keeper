@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jorisdejosselin/fork-keeper/schema/fork.schema.json",
+  "title": ".fork.yaml",
+  "description": "What a managed fork is, where its upstream is and why it exists. Lives on the fork's joict branch.",
+  "type": "object",
+  "required": ["upstream", "why"],
+  "additionalProperties": false,
+  "properties": {
+    "upstream": {"type": "string", "pattern": "^[\\w.-]+/[\\w.-]+$", "description": "owner/repo on GitHub"},
+    "why": {"type": "string", "description": "Why this fork exists, in a sentence or two"},
+    "follow": {"enum": ["release", "branch", "none"], "default": "release", "description": "release: build on upstream's newest tag matching tags. branch: build on the newest commit of branch. none: no builds; the fork only carries an upstream pull request"},
+    "tags": {"type": "string", "description": "Regular expression for upstream release tags. Default ^v?[0-9]+(\\.[0-9]+)*$"},
+    "branch": {"type": "string", "description": "Upstream branch for follow: branch. Default: upstream's default branch"},
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Build a container image from the patched upstream and push it to ghcr.io/<owner>/<repo>:<release>",
+      "properties": {
+        "dockerfile": {"type": "string", "default": "Dockerfile"},
+        "context": {"type": "string", "default": "."},
+        "platforms": {"type": "array", "items": {"type": "string"}, "default": ["linux/amd64", "linux/arm64"]}
+      }
+    },
+    "patches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["file", "why"],
+        "additionalProperties": false,
+        "properties": {
+          "file": {"type": "string", "description": "Name in .joict/patches"},
+          "why": {"type": "string"},
+          "upstream": {"type": "string", "format": "uri", "description": "Upstream pull request or issue for this patch"}
+        }
+      }
+    },
+    "upstream_pr": {"type": "string", "format": "uri", "description": "For follow: none: the upstream pull request this fork exists for"},
+    "consumers": {
+      "type": "array",
+      "description": "What uses this fork, so retiring it knows what to change",
+      "items": {
+        "type": "object",
+        "required": ["where"],
+        "additionalProperties": false,
+        "properties": {
+          "where": {"type": "string", "description": "repo:path, e.g. home2673923/automation:argocd/plextraktsync.yaml"},
+          "what": {"type": "string", "description": "e.g. image, release zip, binary"}
+        }
+      }
+    }
+  }
+}

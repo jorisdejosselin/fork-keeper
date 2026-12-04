@@ -1,0 +1,340 @@
+name: sync
+
+# Builds a fork from upstream plus .joict/patches and publishes it as
+# <upstream version>-joict<patch level>. Called from each fork's
+# .github/workflows/fork-keeper.yml (see templates/fork-keeper.yml).
+#
+# The fork's default branch, joict, holds only the recipe:
+#   .fork.yaml            what the fork is, where upstream is, why it exists
+#   .joict/base           the upstream tag (or commit) the last release is built on
+#   .joict/patch-level    n in -joict<n>; bump it in the commit that changes a patch
+#   .joict/patches/*.patch
+#   .joict/toolchain.sh   optional: prints dotnet=, go=, python=, node= versions
+#   .joict/build.sh       optional: build.sh <upstream checkout> <dist dir>;
+#                         every file directly in <dist dir> becomes a release asset
+#   .joict/test.sh        optional: test.sh <upstream checkout>
+# Upstream history is never pushed, so the job's own GITHUB_TOKEN is enough.
+#
+# On a pull request to joict it only checks: patches apply, build and tests
+# pass. It opens no issues and publishes nothing.
+#
+# Issues it opens carry the label fork-keeper and one of conflict,
+# build-failed or upstreamed. The fork-keeper server watches those labels: it
+# alerts over Telegram and starts the fix bot.
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner label. GitHub-hosted unless a fork needs its own.
+        type: string
+        default: ubuntu-24.04
+
+jobs:
+  sync:
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: write
+      issues: write
+      actions: write
+      packages: write
+    concurrency:
+      group: fork-keeper-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - name: Check out the recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: recipe
+
+      - name: Read .fork.yaml
+        id: spec
+        working-directory: recipe
+        run: |
+          test -f .fork.yaml || { echo "::error::.fork.yaml is missing"; exit 1; }
+          y() { yq -r "$1" .fork.yaml; }
+          {
+            echo "upstream=$(y '.upstream')"
+            echo "follow=$(y '.follow // "release"')"
+            echo "tags=$(y '.tags // "^v?[0-9]+(\\.[0-9]+)*$"')"
+            echo "branch=$(y '.branch // ""')"
+            echo "image=$(y '.image != null')"
+            echo "dockerfile=$(y '.image.dockerfile // "Dockerfile"')"
+            echo "context=$(y '.image.context // "."')"
+            echo "platforms=$(y '(.image.platforms // ["linux/amd64","linux/arm64"]) | join(",")')"
+          } >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+      - name: Find upstream's newest ${{ steps.spec.outputs.follow }}
+        id: upstream
+        if: steps.spec.outputs.follow != 'none'
+        env:
+          UPSTREAM: ${{ steps.spec.outputs.upstream }}
+          FOLLOW: ${{ steps.spec.outputs.follow }}
+          TAGS: ${{ steps.spec.outputs.tags }}
+          BRANCH: ${{ steps.spec.outputs.branch }}
+        run: |
+          url="https://github.com/${UPSTREAM}.git"
+          if [ "$FOLLOW" = release ]; then
+            latest=$(git ls-remote --tags --refs "$url" | sed 's|.*refs/tags/||' | grep -E -- "$TAGS" | sort -V | tail -1)
+            version="$latest"
+          else
+            branch="${BRANCH:-$(git ls-remote --symref "$url" HEAD | sed -n 's|^ref: refs/heads/\(.*\)\tHEAD$|\1|p')}"
+            latest=$(git ls-remote "$url" "refs/heads/${branch}" | cut -f1)
+            version="${branch}-$(date -u +%Y%m%d)-${latest:0:7}"
+          fi
+          test -n "$latest" || { echo "::error::no upstream ${FOLLOW} found in ${UPSTREAM}"; exit 1; }
+          current=$(tr -d '[:space:]' < recipe/.joict/base 2>/dev/null || true)
+          level=$(tr -d '[:space:]' < recipe/.joict/patch-level 2>/dev/null || echo 1)
+          # A new upstream starts again at -joict1. In branch mode the version
+          # is only computed for a new base; an unchanged one keeps its tag.
+          if [ "$latest" != "$current" ]; then level=1; moved=true; else moved=false; fi
+          if [ "$FOLLOW" = branch ] && [ "$moved" = false ]; then
+            version=$(gh release list -R "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""' | sed 's/-joict[0-9]*$//')
+            version="${version:-${BRANCH:-main}-$(date -u +%Y%m%d)-${latest:0:7}}"
+          fi
+          {
+            echo "latest=${latest}"
+            echo "current=${current}"
+            echo "moved=${moved}"
+            echo "level=${level}"
+            echo "tag=${version}-joict${level}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream ${FOLLOW}: ${latest}; recipe built on: ${current:-nothing yet}; release ${version}-joict${level}"
+
+      - name: Labels
+        if: steps.spec.outputs.follow != 'none' && env.PUBLISH == 'true'
+        run: |
+          gh label create fork-keeper -R "$GITHUB_REPOSITORY" --color 5319e7 --description "Opened by the fork-keeper sync" --force
+          gh label create conflict -R "$GITHUB_REPOSITORY" --color d93f0b --description "A patch does not apply to upstream" --force
+          gh label create build-failed -R "$GITHUB_REPOSITORY" --color b60205 --description "Patched upstream does not build or pass its tests" --force
+          gh label create upstreamed -R "$GITHUB_REPOSITORY" --color 0e8a16 --description "Upstream already contains a patch" --force
+
+      - name: Check out upstream ${{ steps.upstream.outputs.latest }}
+        if: steps.spec.outputs.follow != 'none'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.spec.outputs.upstream }}
+          ref: ${{ steps.upstream.outputs.latest }}
+          path: upstream
+          persist-credentials: false
+
+      - name: Apply patches
+        id: patch
+        if: steps.spec.outputs.follow != 'none'
+        working-directory: upstream
+        env:
+          LATEST: ${{ steps.upstream.outputs.latest }}
+        run: |
+          applied=0; upstreamed=""; failed=""
+          shopt -s nullglob
+          for p in ../recipe/.joict/patches/*.patch; do
+            name=$(basename "$p")
+            if git apply --check "$p" 2>/dev/null; then
+              git apply "$p"; applied=$((applied + 1)); echo "applied ${name}"
+            elif git apply --reverse --check "$p" 2>/dev/null; then
+              upstreamed="${upstreamed} ${name}"; echo "::warning::${name} is already in upstream ${LATEST}"
+            else
+              failed="${failed} ${name}"; echo "::error::${name} does not apply to upstream ${LATEST}"
+              git apply --check -v "$p" 2>&1 | tail -20 || true
+            fi
+          done
+          {
+            echo "applied=${applied}"
+            echo "upstreamed=${upstreamed# }"
+            echo "failed=${failed# }"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Report a patch that no longer applies
+        if: steps.patch.outputs.failed != ''
+        env:
+          UPSTREAM: ${{ steps.spec.outputs.upstream }}
+          LATEST: ${{ steps.upstream.outputs.latest }}
+          FAILED: ${{ steps.patch.outputs.failed }}
+        run: |
+          if [ "$PUBLISH" = true ]; then
+            title="Patches do not apply to upstream ${LATEST}"
+            if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label conflict --search "\"${title}\" in:title" --json number --jq '.[].number')" ]; then
+              gh issue create -R "$GITHUB_REPOSITORY" --label fork-keeper --label conflict --title "$title" --body "Upstream [${UPSTREAM}](https://github.com/${UPSTREAM}) moved to \`${LATEST}\`, and these patches in \`.joict/patches\` no longer apply: \`${FAILED}\`.
+
+          Fix: apply them to upstream \`${LATEST}\` by hand, resolve the conflict, regenerate each with \`git format-patch\`, and open a pull request to \`joict\` that replaces them. What uses this fork stays on the previous release until then.
+
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            fi
+          fi
+          exit 1
+
+      - name: Report patches that upstream already contains
+        if: steps.patch.outputs.upstreamed != '' && env.PUBLISH == 'true'
+        env:
+          LATEST: ${{ steps.upstream.outputs.latest }}
+          UPSTREAMED: ${{ steps.patch.outputs.upstreamed }}
+        run: |
+          title="Upstream ${LATEST} already contains some of our patches"
+          if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label upstreamed --search "\"${title}\" in:title" --json number --jq '.[].number')" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --label fork-keeper --label upstreamed --title "$title" --body "Upstream \`${LATEST}\` already contains: \`${UPSTREAMED}\`.
+
+          Remove them from \`.joict/patches\` and from \`patches\` in \`.fork.yaml\`. When none are left, point what uses this fork back at upstream and retire it."
+          fi
+
+      - name: Move the recipe to upstream ${{ steps.upstream.outputs.latest }}
+        # Only in the working tree: committed after build and tests pass, so the
+        # build scripts already see the new base and patch level.
+        if: steps.spec.outputs.follow != 'none' && steps.upstream.outputs.moved == 'true'
+        working-directory: recipe
+        env:
+          LATEST: ${{ steps.upstream.outputs.latest }}
+        run: |
+          mkdir -p .joict
+          printf '%s\n' "$LATEST" > .joict/base
+          printf '1\n' > .joict/patch-level
+
+      - name: Decide the release
+        id: release
+        if: steps.spec.outputs.follow != 'none'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"; echo "Release ${TAG} already exists"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          # Pull requests always build: that is the check.
+          if [ "$PUBLISH" != true ] || ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Toolchain
+        id: toolchain
+        if: steps.release.outputs.build == 'true'
+        run: |
+          if [ -x recipe/.joict/toolchain.sh ]; then recipe/.joict/toolchain.sh upstream | tee -a "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: steps.toolchain.outputs.dotnet != ''
+        with:
+          dotnet-version: ${{ steps.toolchain.outputs.dotnet }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.toolchain.outputs.go != ''
+        with:
+          go-version: ${{ steps.toolchain.outputs.go }}
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.toolchain.outputs.python != ''
+        with:
+          python-version: ${{ steps.toolchain.outputs.python }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.toolchain.outputs.node != ''
+        with:
+          node-version: ${{ steps.toolchain.outputs.node }}
+
+      - name: Build
+        id: build
+        if: steps.release.outputs.build == 'true'
+        run: |
+          mkdir -p dist
+          if [ -x recipe/.joict/build.sh ]; then recipe/.joict/build.sh "$PWD/upstream" "$PWD/dist"; fi
+          find dist -maxdepth 1 -type f | sort
+
+      - name: Test
+        if: steps.release.outputs.build == 'true'
+        run: |
+          if [ -x recipe/.joict/test.sh ]; then recipe/.joict/test.sh "$PWD/upstream"; else echo "no .joict/test.sh"; fi
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: steps.release.outputs.build == 'true' && steps.spec.outputs.image == 'true'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.release.outputs.build == 'true' && steps.spec.outputs.image == 'true'
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.release.outputs.build == 'true' && steps.spec.outputs.image == 'true' && env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Image name
+        id: image
+        if: steps.release.outputs.build == 'true' && steps.spec.outputs.image == 'true'
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Build the image${{ env.PUBLISH == 'true' && ' and push it' || '' }}
+        if: steps.release.outputs.build == 'true' && steps.spec.outputs.image == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: upstream/${{ steps.spec.outputs.context }}
+          file: upstream/${{ steps.spec.outputs.context }}/${{ steps.spec.outputs.dockerfile }}
+          platforms: ${{ steps.spec.outputs.platforms }}
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.image.outputs.name }}:${{ steps.upstream.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.upstream.outputs.tag }}
+
+      - name: Record and close what this run settled
+        # Reached only when patches apply, build and tests pass: a conflict or
+        # build-failed issue for this upstream is settled.
+        if: steps.spec.outputs.follow != 'none' && env.PUBLISH == 'true'
+        working-directory: recipe
+        env:
+          LATEST: ${{ steps.upstream.outputs.latest }}
+          MOVED: ${{ steps.upstream.outputs.moved }}
+        run: |
+          if [ "$MOVED" = true ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .joict/base .joict/patch-level
+            git commit -m "chore: build on upstream ${LATEST}"
+            git push origin HEAD:joict
+          fi
+          for kind in conflict build-failed; do
+            for n in $(gh issue list -R "$GITHUB_REPOSITORY" --state open --label "$kind" --json number --jq '.[].number'); do
+              gh issue close "$n" -R "$GITHUB_REPOSITORY" --reason completed --comment "Settled: upstream ${LATEST} builds with our patches (${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+            done
+          done
+
+      - name: Publish ${{ steps.upstream.outputs.tag }}
+        if: steps.release.outputs.build == 'true' && env.PUBLISH == 'true'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+          UPSTREAM: ${{ steps.spec.outputs.upstream }}
+          LATEST: ${{ steps.upstream.outputs.latest }}
+          FOLLOW: ${{ steps.spec.outputs.follow }}
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          shopt -s nullglob
+          patches=""
+          for p in recipe/.joict/patches/*.patch; do
+            patches="${patches}- $(sed -n 's/^Subject: \(\[PATCH[^]]*\] \)\{0,1\}//p' "$p" | head -1)
+          "
+          done
+          if [ "$FOLLOW" = release ]; then from="[${LATEST}](https://github.com/${UPSTREAM}/releases/tag/${LATEST})"; else from="[${LATEST:0:7}](https://github.com/${UPSTREAM}/commit/${LATEST})"; fi
+          notes="Upstream ${from} with:
+
+          ${patches:-no patches}"
+          if [ -n "$IMAGE" ]; then notes="${notes}
+          Image: \`${IMAGE}:${TAG}\`"; fi
+          gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" \
+            --target "$(git -C recipe rev-parse HEAD)" --title "$TAG" --notes "$notes"
+
+      - name: Report a build or test failure
+        if: failure() && env.PUBLISH == 'true' && steps.patch.outputs.failed == ''
+        env:
+          LATEST: ${{ steps.upstream.outputs.latest }}
+        run: |
+          test -n "$LATEST" || exit 0
+          title="Upstream ${LATEST} with our patches does not build or pass tests"
+          if [ -z "$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label build-failed --search "\"${title}\" in:title" --json number --jq '.[].number')" ]; then
+            gh issue create -R "$GITHUB_REPOSITORY" --label fork-keeper --label build-failed --title "$title" --body "The patches apply to \`${LATEST}\`, but the build, the tests or the image build failed. What uses this fork stays on the previous release.
+
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          fi
+
+      - name: Keep the schedule alive
+        if: always() && env.PUBLISH == 'true'
+        # GitHub disables scheduled workflows after 60 days without repository
+        # activity. Re-enabling on every run keeps this one going.
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/fork-keeper.yml/enable" || true
