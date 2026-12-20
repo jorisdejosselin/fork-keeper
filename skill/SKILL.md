@@ -16,6 +16,7 @@ Every fork lives in the GitHub organization `joict-forks` and is listed by `list
   - `.joict/patch-level`: `n` in the release name.
   - `.joict/patches/*.patch`: our changes, applied with `git apply`.
   - Optional `.joict/toolchain.sh`, `.joict/build.sh`, `.joict/test.sh`.
+  - A build that needs a signing key or other secret reads it from the JSON file named by `BUILD_SECRETS_FILE`, filled from the fork's `BUILD_SECRETS` Actions secret (`gh secret set BUILD_SECRETS -R joict-forks/<repo>`). Pull request checks get no secrets, so `build.sh` must still build without them (unsigned or with a throwaway key).
 - Every day, and on `sync_fork`, the `fork-keeper` workflow checks out upstream's newest release, applies the patches, builds and tests, and publishes release `<upstream version>-joict<n>`. With an `image` block it also pushes `ghcr.io/joict-forks/<repo>:<release>`, which the cluster pulls through `zot.joict.nl`.
 - What uses the fork follows its releases through Renovate. fork-keeper never deploys anything.
 - Changes to `joict` go through pull requests, which the user merges after their check has built and tested the change. Only the sync workflow commits to `joict` directly (moving `.joict/base`); `joict` cannot be force-pushed or deleted.

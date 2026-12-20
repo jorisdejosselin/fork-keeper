@@ -9,9 +9,13 @@ name: sync
 #   .joict/base           the upstream tag (or commit) the last release is built on
 #   .joict/patch-level    n in -joict<n>; bump it in the commit that changes a patch
 #   .joict/patches/*.patch
-#   .joict/toolchain.sh   optional: prints dotnet=, go=, python=, node= versions
+#   .joict/toolchain.sh   optional: prints dotnet=, go=, python=, node=, java= versions
 #   .joict/build.sh       optional: build.sh <upstream checkout> <dist dir>;
-#                         every file directly in <dist dir> becomes a release asset
+#                         every file directly in <dist dir> becomes a release asset.
+#                         BUILD_SECRETS_FILE names a JSON file with the fork's
+#                         BUILD_SECRETS Actions secret (signing keys and the like),
+#                         except on pull requests: the fix bot opens those, so their
+#                         check builds without secrets and build.sh must cope.
 #   .joict/test.sh        optional: test.sh <upstream checkout>
 # Upstream history is never pushed, so the job's own GITHUB_TOKEN is enough.
 #
@@ -29,6 +33,10 @@ on:
         description: Runner label. GitHub-hosted unless a fork needs its own.
         type: string
         default: ubuntu-24.04
+    secrets:
+      BUILD_SECRETS:
+        description: JSON for .joict/build.sh; withheld on pull requests.
+        required: false
 
 jobs:
   sync:
@@ -233,12 +241,24 @@ jobs:
         if: steps.toolchain.outputs.node != ''
         with:
           node-version: ${{ steps.toolchain.outputs.node }}
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.toolchain.outputs.java != ''
+        with:
+          distribution: temurin
+          java-version: ${{ steps.toolchain.outputs.java }}
 
       - name: Build
         id: build
         if: steps.release.outputs.build == 'true'
+        env:
+          BUILD_SECRETS: ${{ github.event_name != 'pull_request' && secrets.BUILD_SECRETS || '' }}
         run: |
           mkdir -p dist
+          if [ -n "$BUILD_SECRETS" ]; then
+            export BUILD_SECRETS_FILE="$RUNNER_TEMP/build-secrets.json"
+            (umask 077; printf '%s' "$BUILD_SECRETS" > "$BUILD_SECRETS_FILE")
+          fi
+          unset BUILD_SECRETS
           if [ -x recipe/.joict/build.sh ]; then recipe/.joict/build.sh "$PWD/upstream" "$PWD/dist"; fi
           find dist -maxdepth 1 -type f | sort
 

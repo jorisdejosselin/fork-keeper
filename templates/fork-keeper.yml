@@ -20,3 +20,5 @@ permissions:
 jobs:
   sync:
     uses: jorisdejosselin/fork-keeper/.github/workflows/sync.yml@VERSION
+    secrets:
+      BUILD_SECRETS: ${{ secrets.BUILD_SECRETS }}
