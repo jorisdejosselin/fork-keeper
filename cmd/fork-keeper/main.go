@@ -55,8 +55,8 @@ func run(log *slog.Logger) error {
 		WorkflowRef:      env("WORKFLOW_REF", version),
 		WorkflowTemplate: templates.Workflow,
 	}
-	if tok := os.Getenv("TELEGRAM_BOT_TOKEN"); tok != "" {
-		s.Telegram = &keeper.Telegram{Token: tok, Chat: os.Getenv("TELEGRAM_CHAT_ID"), API: "https://api.telegram.org", HTTP: client}
+	if tok := os.Getenv("NTFY_TOKEN"); tok != "" {
+		s.Ntfy = &keeper.Ntfy{URL: env("NTFY_URL", "https://ntfy.joict.nl"), Topic: env("NTFY_TOPIC", "forks"), Token: tok, HTTP: client}
 	}
 	if img := os.Getenv("BOT_IMAGE"); img != "" {
 		cfg, err := rest.InClusterConfig()
@@ -67,6 +67,7 @@ func run(log *slog.Logger) error {
 		if err != nil {
 			return err
 		}
+		s.Pods = kube
 		s.Bot = &keeper.Bot{Kube: kube, Namespace: env("BOT_NAMESPACE", "fork-keeper-bots"), Image: img, AgentConfig: env("BOT_CONFIG", "fork-fixer-agent"), LLMSecret: env("BOT_LLM_SECRET", "fork-fixer-litellm"), LLMBase: env("LITELLM_BASE_URL", "http://litellm.ai-stack.svc:4000/v1")}
 	}
 	tokens, err := keeper.LoadTokens(env("TOKENS_DIR", "/etc/fork-keeper/tokens"))
@@ -100,7 +101,7 @@ func run(log *slog.Logger) error {
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	log.Info("listening", "addr", srv.Addr, "version", version, "bot", s.Bot != nil, "telegram", s.Telegram != nil)
+	log.Info("listening", "addr", srv.Addr, "version", version, "bot", s.Bot != nil, "ntfy", s.Ntfy != nil)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

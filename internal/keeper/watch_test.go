@@ -107,7 +107,7 @@ func setup(t *testing.T, routes map[string]string) (*Service, *fakeGitHub, *sent
 		"GET /repos/Taxel/PlexTraktSync/issues/2600":                  `{"state":"closed","pull_request":{"merged_at":"2026-12-01T00:00:00Z"}}`,
 		"GET /repos/ron/renpho-escs20m/issues/16":                     `{"state":"open","pull_request":{"merged_at":null}}`,
 		"GET /repos/joict-forks/plextraktsync/issues":                 `[{"number":3,"title":"Patches do not apply to upstream 0.36.0","html_url":"https://github.com/joict-forks/plextraktsync/issues/3","labels":[{"name":"fork-keeper"},{"name":"conflict"}]}]`,
-		"GET /repos/joict-forks/plextraktsync/pulls":                  `[{"number":4,"html_url":"https://github.com/joict-forks/plextraktsync/pull/4","head":{"ref":"fix/3","sha":"abc"},"labels":[]}]`,
+		"GET /repos/joict-forks/plextraktsync/pulls":                  `[{"number":4,"html_url":"https://github.com/joict-forks/plextraktsync/pull/4","head":{"ref":"fix/issue-3","sha":"abc"},"labels":[]}]`,
 		"GET /repos/joict-forks/plextraktsync/commits/abc/check-runs": `{"total_count":1,"check_runs":[{"status":"completed","conclusion":"failure"}]}`,
 	}
 	for k, v := range routes {
@@ -118,20 +118,24 @@ func setup(t *testing.T, routes map[string]string) (*Service, *fakeGitHub, *sent
 	t.Cleanup(srv.Close)
 
 	alerts := &sentAlerts{}
-	tg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
+	nt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m struct{ Topic, Title, Message, Click string }
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil || m.Topic != "forks" || r.Header.Get("Authorization") != "Bearer t" {
+			t.Errorf("ntfy request: %+v %v", m, err)
+		}
 		alerts.mu.Lock()
-		alerts.msgs = append(alerts.msgs, r.PostForm.Get("text"))
+		alerts.msgs = append(alerts.msgs, m.Title+"\n"+m.Message+"\n"+m.Click)
 		alerts.mu.Unlock()
 	}))
-	t.Cleanup(tg.Close)
+	t.Cleanup(nt.Close)
 
 	kube := fake.NewClientset()
 	s := &Service{
-		GH:       &GitHub{AppID: "12345", Key: key, Org: "joict-forks", API: srv.URL, HTTP: srv.Client()},
-		Telegram: &Telegram{Token: "t", Chat: "c", API: tg.URL, HTTP: tg.Client()},
-		Bot:      &Bot{Kube: kube, Namespace: "fork-keeper-bots", Image: "bot:1", AgentConfig: "cfg", LLMSecret: "llm", LLMBase: "http://llm"},
-		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		GH:   &GitHub{AppID: "12345", Key: key, Org: "joict-forks", API: srv.URL, HTTP: srv.Client()},
+		Ntfy: &Ntfy{URL: nt.URL, Topic: "forks", Token: "t", HTTP: nt.Client()},
+		Pods: kube,
+		Bot:  &Bot{Kube: kube, Namespace: "fork-keeper-bots", Image: "bot:1", AgentConfig: "cfg", LLMSecret: "llm", LLMBase: "http://llm"},
+		Log:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	return s, f, alerts, kube
 }
@@ -195,7 +199,7 @@ func TestTickAlertsStartsBotAndReportsChecks(t *testing.T) {
 func TestTickDoesNotRepeat(t *testing.T) {
 	s, f, alerts, _ := setup(t, map[string]string{
 		"GET /repos/joict-forks/plextraktsync/issues": `[{"number":3,"title":"t","labels":[{"name":"fork-keeper"},{"name":"conflict"},{"name":"alerted"},{"name":"bot"}]},{"number":9,"title":"Upstream merged the pull request for 0001-a.patch","labels":[{"name":"upstream-merged"}]}]`,
-		"GET /repos/joict-forks/plextraktsync/pulls":  `[{"number":4,"head":{"ref":"fix/3","sha":"abc"},"labels":[{"name":"checked"}]}]`,
+		"GET /repos/joict-forks/plextraktsync/pulls":  `[{"number":4,"head":{"ref":"fix/issue-3","sha":"abc"},"labels":[{"name":"checked"}]}]`,
 	})
 	s.Tick(context.Background())
 	if len(alerts.msgs) != 1 || !strings.Contains(alerts.msgs[0], "upstream merged") {

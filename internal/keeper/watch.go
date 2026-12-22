@@ -2,6 +2,7 @@ package keeper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -15,8 +16,14 @@ func (s *Service) Tick(ctx context.Context) {
 		s.Log.Error("list forks", "err", err)
 		return
 	}
+	var uses map[string][]use
+	if s.Pods != nil {
+		if uses, err = s.running(ctx); err != nil {
+			s.Log.Error("list pods", "err", err)
+		}
+	}
 	for _, r := range rs {
-		if err := s.watchFork(ctx, r); err != nil {
+		if err := s.watchFork(ctx, r, uses[strings.ToLower(r.Name)]); err != nil {
 			s.Log.Error("watch", "fork", r.Name, "err", err)
 		}
 	}
@@ -27,13 +34,13 @@ func (s *Service) Tick(ctx context.Context) {
 		}
 		for _, j := range done {
 			if j.Failed {
-				s.alert(ctx, fmt.Sprintf("🤖 The fork fix bot could not solve %s. Its notes are on the issue; pick it up with fork-keeper's explain_fork.", j.Issue))
+				s.alert(ctx, Alert{Title: "The fork fix bot could not solve it", Text: "Its notes are on the issue; pick it up with fork-keeper's explain_fork.", Click: j.Issue, Tags: []string{"robot"}})
 			}
 		}
 	}
 }
 
-func (s *Service) watchFork(ctx context.Context, r repo) error {
+func (s *Service) watchFork(ctx context.Context, r repo, uses []use) error {
 	sp, _, err := s.spec(ctx, r.Name)
 	if err != nil {
 		return err
@@ -41,13 +48,18 @@ func (s *Service) watchFork(ctx context.Context, r repo) error {
 	if sp.Follow == "none" {
 		return s.watchUpstreamPROnly(ctx, r, sp)
 	}
-	if err := s.watchIssues(ctx, r, sp); err != nil {
+	open, err := s.openIssues(ctx, r.Name)
+	if err != nil {
 		return err
 	}
-	if err := s.watchFixPRs(ctx, r); err != nil {
-		return err
-	}
-	return s.watchPatchLinks(ctx, r, sp)
+	// One check failing must not hide what the others find.
+	return errors.Join(
+		s.watchIssues(ctx, r, sp, open),
+		s.watchFixPRs(ctx, r),
+		s.watchPatchLinks(ctx, r, sp),
+		s.watchSync(ctx, r, open),
+		s.watchBehind(ctx, r, uses, open),
+	)
 }
 
 func (s *Service) label(ctx context.Context, name string, number int, label string) error {
@@ -59,37 +71,44 @@ func (s *Service) comment(ctx context.Context, name string, number int, body str
 }
 
 var alertText = map[string]string{
-	"conflict":        "⚠️ Fork %s: a patch no longer applies to upstream.\n%s\n%s",
-	"build-failed":    "⚠️ Fork %s: patched upstream does not build or pass its tests.\n%s\n%s",
-	"upstreamed":      "🎉 Fork %s: upstream already contains one of our patches.\n%s\n%s",
-	"upstream-merged": "🎉 Fork %s: upstream merged a pull request for one of our patches.\n%s\n%s",
+	"conflict":        "a patch no longer applies",
+	"build-failed":    "patched upstream does not build or pass its tests",
+	"upstreamed":      "upstream already contains one of our patches",
+	"upstream-merged": "upstream merged one of our patches",
+	"behind":          "the cluster runs an old release",
+	"sync-failed":     "the daily sync is not working",
 }
 
-func (s *Service) watchIssues(ctx context.Context, r repo, sp *Spec) error {
-	is, err := s.openIssues(ctx, r.Name)
-	if err != nil {
-		return err
-	}
-	for _, i := range is {
+// botFixes are the issues the fix bot can solve: those that need the recipe changed.
+var botFixes = map[string]bool{"conflict": true, "build-failed": true, "upstreamed": true}
+
+// botBranch starts the bot's branch names (see entrypoint.sh in the automation
+// repository). Other fix/ branches are people's own.
+const botBranch = "fix/issue-"
+
+func (s *Service) watchIssues(ctx context.Context, r repo, sp *Spec, open []issue) error {
+	for _, i := range open {
 		if i.PullRequest != nil {
 			continue
 		}
 		kind := i.kind()
 		if !i.has("alerted") {
-			text, ok := alertText[kind]
-			if !ok {
-				text = "Fork %s: %s\n%s"
+			a := Alert{Title: "Fork " + r.Name, Text: i.Title, Click: i.HTMLURL, Tags: []string{"warning"}}
+			if t, ok := alertText[kind]; ok {
+				a.Title += ": " + t
 			}
-			next := ""
-			if s.Bot != nil && kind != "upstream-merged" {
-				next = "The fix bot is on it; you get its pull request to review."
+			if strings.HasPrefix(kind, "upstream") {
+				a.Tags = []string{"tada"}
 			}
-			s.alert(ctx, fmt.Sprintf(text, r.Name, i.Title+" "+i.HTMLURL, next))
+			if s.Bot != nil && botFixes[kind] {
+				a.Text += "\nThe fix bot is on it; you get its pull request to review."
+			}
+			s.alert(ctx, a)
 			if err := s.label(ctx, r.Name, i.Number, "alerted"); err != nil {
 				return err
 			}
 		}
-		if s.Bot == nil || i.has("bot") || kind == "" || kind == "upstream-merged" {
+		if s.Bot == nil || i.has("bot") || !botFixes[kind] {
 			continue
 		}
 		if !s.Bot.Exists(ctx, r.Name, i.Number) {
@@ -105,7 +124,7 @@ func (s *Service) watchIssues(ctx context.Context, r repo, sp *Spec) error {
 		if err := s.label(ctx, r.Name, i.Number, "bot"); err != nil {
 			return err
 		}
-		_ = s.comment(ctx, r.Name, i.Number, "fork-keeper started the fix bot for this. It opens a pull request from a `fix/` branch, or explains here what it tried.")
+		_ = s.comment(ctx, r.Name, i.Number, "fork-keeper started the fix bot for this. It opens a pull request from a `fix/issue-` branch, or explains here what it tried.")
 	}
 	return nil
 }
@@ -131,7 +150,7 @@ func (s *Service) watchFixPRs(ctx context.Context, r repo) error {
 		return err
 	}
 	for _, p := range prs {
-		if !strings.HasPrefix(p.Head.Ref, "fix/") || hasLabel(p.Labels, "checked") {
+		if !strings.HasPrefix(p.Head.Ref, botBranch) || hasLabel(p.Labels, "checked") {
 			continue
 		}
 		var cr struct {
@@ -158,9 +177,9 @@ func (s *Service) watchFixPRs(ctx context.Context, r repo) error {
 			continue
 		}
 		if ok {
-			s.alert(ctx, fmt.Sprintf("✅ Fork %s: the fix bot's pull request builds and passes. Review and merge:\n%s", r.Name, p.HTMLURL))
+			s.alert(ctx, Alert{Title: "Fork " + r.Name + ": the fix bot's pull request passes", Text: "It builds and passes its tests. Review and merge it.", Click: p.HTMLURL, Tags: []string{"white_check_mark"}})
 		} else {
-			s.alert(ctx, fmt.Sprintf("❌ Fork %s: the fix bot's pull request does not build or pass its tests. Over to you:\n%s", r.Name, p.HTMLURL))
+			s.alert(ctx, Alert{Title: "Fork " + r.Name + ": the fix bot's pull request fails", Text: "It does not build or pass its tests. Over to you.", Click: p.HTMLURL, Tags: []string{"x"}})
 			_ = s.comment(ctx, r.Name, p.Number, "The checks failed, so this attempt did not work out. fork-keeper does not retry with another model; pick it up by hand.")
 		}
 		if err := s.label(ctx, r.Name, p.Number, "checked"); err != nil {
@@ -221,6 +240,6 @@ func (s *Service) watchUpstreamPROnly(ctx context.Context, r repo, sp *Spec) err
 	if err := s.GH.Do(ctx, "PATCH", fmt.Sprintf("/repos/%s/%s", s.org(), r.Name), map[string]any{"archived": true}, nil); err != nil {
 		return err
 	}
-	s.alert(ctx, fmt.Sprintf("🗄 Fork %s archived: its upstream pull request is %s.\n%s", r.Name, state, sp.UpstreamPR))
+	s.alert(ctx, Alert{Title: "Fork " + r.Name + " archived", Text: "Its upstream pull request is " + state + ".", Click: sp.UpstreamPR, Tags: []string{"file_cabinet"}})
 	return nil
 }

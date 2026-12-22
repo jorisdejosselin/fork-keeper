@@ -24,7 +24,7 @@ name: sync
 #
 # Issues it opens carry the label fork-keeper and one of conflict,
 # build-failed or upstreamed. The fork-keeper server watches those labels: it
-# alerts over Telegram and starts the fix bot.
+# alerts through ntfy and starts the fix bot.
 
 on:
   workflow_call:

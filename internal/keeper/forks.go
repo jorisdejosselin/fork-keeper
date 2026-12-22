@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"k8s.io/client-go/kubernetes"
 )
 
 // Topic marks a repository in the organization as a managed fork.
@@ -22,10 +24,11 @@ const Branch = "joict"
 
 // Service is what the MCP tools and the watcher work with.
 type Service struct {
-	GH       *GitHub
-	Telegram *Telegram // nil: no alerts
-	Bot      *Bot      // nil: no fix bot
-	Log      *slog.Logger
+	GH   *GitHub
+	Ntfy *Ntfy                // nil: no alerts
+	Bot  *Bot                 // nil: no fix bot
+	Pods kubernetes.Interface // reads pods to see which releases run; nil: no check
+	Log  *slog.Logger
 	// WorkflowRef is the fork-keeper version new forks call, e.g. v1.0.0.
 	WorkflowRef string
 	// WorkflowTemplate is templates/fork-keeper.yml.
@@ -68,7 +71,7 @@ func (i issue) has(label string) bool {
 }
 
 func (i issue) kind() string {
-	for _, k := range []string{"conflict", "build-failed", "upstreamed", "upstream-merged"} {
+	for _, k := range []string{"conflict", "build-failed", "upstreamed", "upstream-merged", "behind", "sync-failed"} {
 		if i.has(k) {
 			return k
 		}
@@ -648,15 +651,15 @@ func (s *Service) Retire(ctx context.Context, name string, archive bool) (string
 		return "", err
 	}
 	b.WriteString("Archived. Its releases and images stay available.")
-	s.alert(ctx, fmt.Sprintf("🗄 Fork %s/%s retired and archived.", s.org(), name))
+	s.alert(ctx, Alert{Title: "Fork " + name + " retired", Text: "Archived. Its releases and images stay available.", Click: d.URL, Tags: []string{"file_cabinet"}})
 	return b.String(), nil
 }
 
-func (s *Service) alert(ctx context.Context, text string) {
-	if s.Telegram == nil {
+func (s *Service) alert(ctx context.Context, a Alert) {
+	if s.Ntfy == nil {
 		return
 	}
-	if err := s.Telegram.Send(ctx, text); err != nil {
-		s.Log.Error("telegram", "err", err)
+	if err := s.Ntfy.Send(ctx, a); err != nil {
+		s.Log.Error("alert", "title", a.Title, "err", err)
 	}
 }

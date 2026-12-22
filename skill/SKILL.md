@@ -18,7 +18,7 @@ Every fork lives in the GitHub organization `joict-forks` and is listed by `list
   - Optional `.joict/toolchain.sh`, `.joict/build.sh`, `.joict/test.sh`.
   - A build that needs a signing key or other secret reads it from the JSON file named by `BUILD_SECRETS_FILE`, filled from the fork's `BUILD_SECRETS` Actions secret (`gh secret set BUILD_SECRETS -R joict-forks/<repo>`). Pull request checks get no secrets, so `build.sh` must still build without them (unsigned or with a throwaway key).
 - Every day, and on `sync_fork`, the `fork-keeper` workflow checks out upstream's newest release, applies the patches, builds and tests, and publishes release `<upstream version>-joict<n>`. With an `image` block it also pushes `ghcr.io/joict-forks/<repo>:<release>`, which the cluster pulls through `zot.joict.nl`.
-- What uses the fork follows its releases through Renovate. fork-keeper never deploys anything.
+- What uses the fork follows its releases through Renovate. For an image, Renovate must look at `ghcr.io/joict-forks/<repo>`: zot only lists tags it has already pulled. fork-keeper never deploys anything.
 - Changes to `joict` go through pull requests, which the user merges after their check has built and tested the change. Only the sync workflow commits to `joict` directly (moving `.joict/base`); `joict` cannot be force-pushed or deleted.
 
 ## Make a fork
@@ -31,7 +31,12 @@ Every fork lives in the GitHub organization `joict-forks` and is listed by `list
 
 ## When something breaks
 
-The sync opens an issue labelled `conflict`, `build-failed` or `upstreamed`. fork-keeper alerts the user on Telegram and starts the fix bot, a cheap model with a token for that one fork. It opens a pull request from a `fix/` branch, or explains on the issue what it tried. The user gets one more alert when its pull request passes or fails its checks. It does not retry.
+The sync opens an issue labelled `conflict`, `build-failed` or `upstreamed`. fork-keeper alerts the user through ntfy (topic `forks`) and starts the fix bot, a cheap model with a token for that one fork. It opens a pull request from a `fix/issue-` branch, or explains on the issue what it tried. The user gets one more alert when its pull request passes or fails its checks. It does not retry.
+
+fork-keeper opens two kinds itself, without the bot, and closes them once they are settled:
+
+- `behind`: a pod in the cluster has run an older release for more than three days since the next one came out. Find out why the bump did not land: an unmerged Renovate merge request, or a failing lookup in Renovate's log.
+- `sync-failed`: the last daily sync failed without an issue of its own, or none ran for three days.
 
 To take over: `explain_fork`, read the issue and the run, apply the patches to the new upstream release by hand, resolve, regenerate each patch with `git format-patch`, and open a pull request to `joict` replacing them. Keep the patch level as it is: a new upstream release already starts at 1.
 
