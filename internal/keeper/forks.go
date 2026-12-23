@@ -203,11 +203,12 @@ type PatchView struct {
 	UpstreamState string `json:"upstream_state,omitempty"`
 }
 
-// Detail is what explain_fork returns.
+// Detail is what explain_fork returns. Its field names must differ from those
+// of the embedded Fork, or the MCP schema leaves the embedded field out.
 type Detail struct {
 	Fork
 	Spec           *Spec       `json:"spec,omitempty"`
-	Patches        []PatchView `json:"patch_list,omitempty"`
+	PatchList      []PatchView `json:"patch_list,omitempty"`
 	UpstreamNewest string      `json:"upstream_newest,omitempty"`
 	UpstreamPR     string      `json:"upstream_pr_state,omitempty"`
 }
@@ -230,7 +231,7 @@ func (s *Service) Explain(ctx context.Context, name string) (*Detail, error) {
 		if p.Upstream != "" {
 			pv.UpstreamState = s.linkState(ctx, p.Upstream)
 		}
-		d.Patches = append(d.Patches, pv)
+		d.PatchList = append(d.PatchList, pv)
 	}
 	if sp.UpstreamPR != "" {
 		d.UpstreamPR = s.linkState(ctx, sp.UpstreamPR)
@@ -630,7 +631,7 @@ func (s *Service) Retire(ctx context.Context, name string, archive bool) (string
 	var b strings.Builder
 	fmt.Fprintf(&b, "Retiring %s (upstream %s).\n", name, d.Upstream)
 	open := 0
-	for _, p := range d.Patches {
+	for _, p := range d.PatchList {
 		fmt.Fprintf(&b, "- patch %s: %s (upstream: %s %s)\n", p.File, p.Why, p.Upstream, p.UpstreamState)
 		if p.UpstreamState != "merged" {
 			open++
