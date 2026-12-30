@@ -128,6 +128,24 @@ func TestSyncFailed(t *testing.T) {
 	}
 }
 
+func TestSyncPicksNewestCompletedRun(t *testing.T) {
+	all := fmt.Sprintf(`{"workflow_runs":[
+		{"conclusion":"success","created_at":%q,"html_url":"https://old"},
+		{"conclusion":"success","created_at":%q,"html_url":"https://new"},
+		{"conclusion":"","created_at":%q,"html_url":"https://running"}
+	]}`, ago(5*day), ago(day), ago(time.Minute))
+	s, f, _, _ := setup(t, quiet(`[]`, `[]`, all))
+	s.Tick(context.Background())
+	if is := f.wrote(newIssue); len(is) != 0 {
+		t.Fatalf("issues %q", is)
+	}
+	for _, q := range f.asked("/actions/workflows/fork-keeper.yml/runs") {
+		if strings.Contains(q, "status=completed") {
+			t.Errorf("asked for the filtered runs that can be stale: %q", q)
+		}
+	}
+}
+
 func TestOwnFixBranchIsNotTheBots(t *testing.T) {
 	routes := quiet(`[]`, `[]`, runs("success", day))
 	routes["GET /repos/joict-forks/PlexTraktSync/pulls"] = `[{"number":10,"head":{"ref":"fix/assist-screen-off","sha":"abc"},"labels":[]}]`

@@ -27,6 +27,7 @@ type fakeGitHub struct {
 	key    *rsa.PrivateKey
 	mu     sync.Mutex
 	writes []string
+	gets   []string
 	routes map[string]string // "GET /path" -> JSON or raw body
 }
 
@@ -42,6 +43,10 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.writes = append(f.writes, key+" "+string(b))
+		f.mu.Unlock()
+	} else {
+		f.mu.Lock()
+		f.gets = append(f.gets, r.URL.RequestURI())
 		f.mu.Unlock()
 	}
 	if body, ok := f.routes[key]; ok {
@@ -82,6 +87,18 @@ func (f *fakeGitHub) wrote(prefix string) []string {
 	for _, w := range f.writes {
 		if strings.HasPrefix(w, prefix) {
 			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func (f *fakeGitHub) asked(substr string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, g := range f.gets {
+		if strings.Contains(g, substr) {
+			out = append(out, g)
 		}
 	}
 	return out

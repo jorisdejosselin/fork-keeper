@@ -128,13 +128,28 @@ func (s *Service) watchSync(ctx context.Context, r repo, open []issue) error {
 			HTMLURL    string    `json:"html_url"`
 		} `json:"workflow_runs"`
 	}
-	if err := s.GH.Do(ctx, "GET", fmt.Sprintf("/repos/%s/%s/actions/workflows/fork-keeper.yml/runs?branch=%s&status=completed&per_page=1", s.org(), r.Name, Branch), nil, &runs); err != nil {
+	// Ask for unfiltered runs: with status=completed, GitHub sometimes answers
+	// from a stale cache with a run days or weeks old, which raised a false
+	// sync-failed alert. Pick the newest completed run ourselves.
+	if err := s.GH.Do(ctx, "GET", fmt.Sprintf("/repos/%s/%s/actions/workflows/fork-keeper.yml/runs?branch=%s&per_page=10", s.org(), r.Name, Branch), nil, &runs); err != nil {
 		return err
 	}
-	if len(runs.Runs) == 0 {
+	var last struct {
+		Conclusion string
+		CreatedAt  time.Time
+		HTMLURL    string
+	}
+	for _, x := range runs.Runs {
+		if x.Conclusion == "" {
+			continue
+		}
+		if last.CreatedAt.IsZero() || x.CreatedAt.After(last.CreatedAt) {
+			last.Conclusion, last.CreatedAt, last.HTMLURL = x.Conclusion, x.CreatedAt, x.HTMLURL
+		}
+	}
+	if last.CreatedAt.IsZero() {
 		return nil // a new fork: its first run has not finished
 	}
-	last := runs.Runs[0]
 	problem := ""
 	switch {
 	case time.Since(last.CreatedAt) > silentAfter:
